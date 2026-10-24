@@ -5,8 +5,10 @@ schema notes or an `EXPLAIN` plan), and it flags common performance
 anti-patterns, suggests indexes, and rewrites a couple of safe patterns
 automatically.
 
-No backend, no build step, no dependencies — open `sql-optimizer.html` in a
-browser and it runs.
+No backend, no build step — open `sql-optimizer.html` in a browser and it
+runs. SQL parsing uses [`node-sql-parser`](https://github.com/taozhi8833998/node-sql-parser),
+loaded from a CDN (see [Dependencies](#dependencies)), so the first load
+needs network access; the browser caches it after that.
 
 ## Features
 
@@ -28,19 +30,42 @@ browser and it runs.
 
 ## Scope and limitations
 
-This is a heuristic linter, table/column detection,
-formatting, and the diff view are all regex-based over a whitespace-normalized
-copy of the query. That's a deliberate trade-off for a zero-dependency, 100%
-client-side tool — it won't handle deeply nested subqueries, CTEs, or window
-functions correctly, and it can misparse SQL keywords appearing inside string
-literals.
+This is a heuristic linter. SQL structure — tables, columns, aliases, joins,
+predicates — is parsed into a real AST (`node-sql-parser`) rather than
+guessed from regexes, so it no longer misparses things like a `%`-containing
+string literal or keywords used as function arguments (e.g.
+`EXTRACT(YEAR FROM ...)`). It still won't handle deeply nested subqueries,
+CTEs, or window functions correctly — that's unexplored territory for the
+analysis, not a known-broken one — and if a query doesn't parse at all
+(invalid syntax, an unsupported dialect-specific construct, or just a
+mid-edit paste), the AST-based checks are skipped for that run and a
+"Couldn't fully parse this query" finding explains why, rather than silently
+falling back to a less reliable check.
+
+The Schema/Notes panel, the EXPLAIN panel, and the natural-language query
+builder's intent text are not SQL, so they're still parsed with plain text
+patterns — that's the right tool for free-form notes, not a gap.
+
+Formatting (the multi-line layout in the Query/Optimized panels) and the
+diff view are also still regex-based; that's cosmetic text layout on SQL
+that's already confirmed to parse, so the earlier correctness concerns don't
+apply there.
 
 **The "Optimized Query" panel only auto-rewrites two patterns**:
-`SELECT *` (replaced with a placeholder comment) and `YEAR(col) = year`
-(rewritten to a sargable date range). Every other finding — missing join
-predicates, `NOT IN`, leading-wildcard `LIKE`, unbounded sorts, etc. — is
-flagged with an explanation but left for you to fix manually, since rewriting
-those safely requires understanding intent the tool doesn't have.
+`SELECT *` (including qualified wildcards like `o.*`, replaced with a
+placeholder comment) and a dialect-specific year-equality predicate
+(`EXTRACT(YEAR FROM col) = year` on Postgres, `strftime('%Y', col) = 'year'`
+on SQLite, `YEAR(col) = year` on MySQL/SQL Server — rewritten to a sargable
+date range). Both rewrites are located via the AST and spliced into the
+original text by character offset, not by regex substitution. Every other
+finding — missing join predicates, `NOT IN`, leading-wildcard `LIKE`,
+unbounded sorts, etc. — is flagged with an explanation but left for you to
+fix manually, since rewriting those safely requires understanding intent the
+tool doesn't have.
+
+A multi-statement paste (`SELECT 1; SELECT 2;`) is flagged and only the
+first statement is analyzed, rather than treating the whole blob as one
+query.
 
 The dialect selector (Postgres/MySQL/SQL Server/SQLite) adjusts some analysis
 and generated SQL: date-extraction rewrites recognize each dialect's idiom
@@ -58,7 +83,17 @@ dialect-agnostic since the underlying risk is the same across engines.
 - `sql-optimizer.html` — layout
 - `sql-optimizer.css` — styling, with light/dark theme support via
   `prefers-color-scheme`
-- `sql-optimizer.js` — all analysis logic, UI rendering, and state
+- `sql-parser.js` — SQL → AST parsing wrapper around `node-sql-parser`
+  (dialect mapping, column/alias/join extraction, the two auto-rewrites);
+  pure logic, no DOM access
+- `sql-optimizer.js` — analysis logic, UI rendering, and state
+
+## Dependencies
+
+- [`node-sql-parser`](https://github.com/taozhi8833998/node-sql-parser)
+  `5.4.0`, loaded via a pinned, integrity-checked `<script>` tag from unpkg
+  in `sql-optimizer.html`. No npm install, no build step — it's a plain
+  global (`Parser`) like every other script here.
 
 ## Running
 
@@ -66,4 +101,6 @@ dialect-agnostic since the underlying risk is the same across engines.
 open sql-optimizer.html
 ```
 
-or serve the directory with any static file server.
+or serve the directory with any static file server. The first load needs
+network access to fetch the CDN script above; the browser caches it after
+that.

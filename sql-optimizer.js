@@ -94,84 +94,6 @@ function formatSql(sql) {
   return `${formatted};`;
 }
 
-const SQL_KEYWORDS = new Set([
-  "where", "group", "order", "having", "limit", "offset", "fetch", "on", "using",
-  "join", "left", "right", "inner", "full", "cross", "union", "select", "and",
-  "or", "as", "set", "into", "values", "top", "by",
-]);
-
-function parenDepthAt(sql, index) {
-  let depth = 0;
-  for (let i = 0; i < index; i += 1) {
-    if (sql[i] === "(") {
-      depth += 1;
-    } else if (sql[i] === ")") {
-      depth -= 1;
-    }
-  }
-  return depth;
-}
-
-function extractFromClause(sql) {
-  const fromMatches = [...sql.matchAll(/\bfrom\b/gi)];
-  const topLevelFrom = fromMatches.find((match) => parenDepthAt(sql, match.index) === 0);
-  if (!topLevelFrom) {
-    return "";
-  }
-
-  const rest = sql.slice(topLevelFrom.index + topLevelFrom[0].length);
-  const endMatch = rest.match(
-    /\bjoin\b|\bwhere\b|\bgroup\s+by\b|\border\s+by\b|\bhaving\b|\blimit\b|\boffset\b|\bunion\b/i
-  );
-  return endMatch ? rest.slice(0, endMatch.index) : rest;
-}
-
-function tableAliases(sql) {
-  const aliases = new Map();
-
-  extractFromClause(sql)
-    .split(",")
-    .forEach((part) => {
-      const tableMatch = part.trim().match(/^([a-z_][\w.]*)\s*(?:as\s+)?([a-z_][\w]*)?/i);
-      if (!tableMatch) {
-        return;
-      }
-      const table = tableMatch[1].split(".").pop();
-      const alias = tableMatch[2] && !SQL_KEYWORDS.has(tableMatch[2].toLowerCase()) ? tableMatch[2] : table;
-      aliases.set(alias, table);
-    });
-
-  const joinPattern = /\bjoin\s+([a-z_][\w.]*)\s+(?:as\s+)?([a-z_][\w]*)?/gi;
-  let match;
-  while ((match = joinPattern.exec(sql))) {
-    const table = match[1].split(".").pop();
-    const alias = match[2] && !SQL_KEYWORDS.has(match[2].toLowerCase()) ? match[2] : table;
-    aliases.set(alias, table);
-  }
-
-  return aliases;
-}
-
-function stripStringLiterals(sql) {
-  return sql.replace(/'(?:[^'\\]|\\.)*'/g, "''");
-}
-
-function detectColumns(sql) {
-  const clean = stripStringLiterals(sql);
-  const aliases = tableAliases(clean);
-  const columns = [];
-  const pattern = /\b([a-z_][\w]*)\.([a-z_][\w]*)\b/gi;
-  let match;
-  while ((match = pattern.exec(clean))) {
-    columns.push({
-      alias: match[1],
-      table: aliases.get(match[1]) || match[1],
-      column: match[2],
-    });
-  }
-  return columns;
-}
-
 function existingIndexSet(schema) {
   const singles = new Set();
   const compounds = new Set();
@@ -212,27 +134,6 @@ function existingIndexSet(schema) {
   return { singles, compounds };
 }
 
-function filterClauses(sql) {
-  const whereMatch = sql.match(
-    /\bwhere\b([\s\S]*?)(?=\bgroup\s+by\b|\border\s+by\b|\bhaving\b|\blimit\b|\boffset\b|\bunion\b|$)/i
-  );
-  const onClauses = [...sql.matchAll(
-    /\bon\b([\s\S]*?)(?=\bjoin\b|\bwhere\b|\bgroup\s+by\b|\border\s+by\b|\bhaving\b|\blimit\b|\boffset\b|\bunion\b|$)/gi
-  )].map((match) => match[1]);
-  const usingClauses = [...sql.matchAll(/\busing\s*\(([^)]*)\)/gi)].map((match) => match[1]);
-
-  return {
-    qualified: [whereMatch ? whereMatch[1] : "", ...onClauses].join(" "),
-    bare: usingClauses.join(" "),
-  };
-}
-
-function appearsInFilter(alias, column, clauses) {
-  const qualifiedPattern = new RegExp(`\\b${alias}\\.${column}\\b`, "i");
-  const barePattern = new RegExp(`\\b${column}\\b`, "i");
-  return qualifiedPattern.test(clauses.qualified) || barePattern.test(clauses.bare);
-}
-
 function pushFinding(report, severity, title, body) {
   report.findings.push({ severity, title, body });
 }
@@ -264,11 +165,10 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
     risks: 0,
     original: rawSql.trim(),
     optimized: rawSql.trim(),
+    parseFailed: false,
   };
   pushBreakdown(report, -20, "Baseline cost", "Every query carries a baseline analysis cost before specific findings are applied.");
 
-  const sql = normalizeWhitespace(rawSql);
-  const columns = detectColumns(sql);
   const existingIndexes = existingIndexSet(schema);
   const explainFindings = analyzeExplain(explainText);
   report.explain.push(...explainFindings.items);
@@ -277,7 +177,8 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
   report.risks += explainFindings.risks;
   explainFindings.breakdown.forEach((item) => report.breakdown.push(item));
 
-  if (!sql) {
+  const trimmedSql = rawSql.trim();
+  if (!trimmedSql) {
     pushFinding(report, "medium", "No query entered", "Paste a SELECT, UPDATE, INSERT, or DELETE statement to analyze.");
     report.optimized = "No SQL query provided.";
     report.cost = Math.max(10, Math.min(100, report.cost));
@@ -286,7 +187,36 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
     return report;
   }
 
-  if (/select\s+\*/i.test(sql)) {
+  const parsed = parseSql(trimmedSql, dialect);
+  if (!parsed.ok) {
+    report.parseFailed = true;
+    pushFinding(
+      report,
+      "medium",
+      "Couldn't fully parse this query",
+      `${parsed.message} AST-based checks (SELECT *, missing WHERE, function-wrapped predicates, NOT IN, OR, LIKE wildcards, unbounded sorts, Cartesian-product risk, index suggestions) are skipped until the query parses cleanly.`
+    );
+    report.cost = Math.max(10, Math.min(100, report.cost));
+    report.optimized = formatSql(report.optimized);
+    report.diff = buildDiff(report.original, report.optimized);
+    report.history = readHistory();
+    return report;
+  }
+
+  if (parsed.multipleStatements) {
+    pushFinding(report, "medium", "Multiple statements detected", "Analyzing the first statement only.");
+  }
+
+  const statement = parsed.statement;
+  // Every rewrite is collected as an offset into the one immutable
+  // trimmedSql string and applied together at the end - mutating
+  // report.optimized incrementally would invalidate later AST offsets
+  // (confirmed: the SELECT * replacement shifts every subsequent
+  // character position, corrupting a later splice-based rewrite).
+  const rewriteEdits = [];
+
+  const starInfo = findSelectStar(statement);
+  if (starInfo) {
     report.cost += 18;
     report.risks += 1;
     pushBreakdown(report, -18, "SELECT *", "Unneeded columns increase reads, memory pressure, and transfer size.");
@@ -296,17 +226,25 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
       "Avoid SELECT *",
       "Select only the columns your screen, API, or job actually needs so the database reads and transfers less data."
     );
-    report.optimized = report.optimized.replace(/select\s+\*/i, "SELECT /* choose explicit columns */");
+    const starPattern = /^(\s*select\s+)(?:[a-z_][\w]*\s*\.\s*)?\*/i;
+    const starMatch = trimmedSql.match(starPattern);
+    if (starMatch) {
+      rewriteEdits.push({
+        startOffset: starMatch[1].length,
+        endOffset: starMatch[0].length,
+        replacement: "/* choose explicit columns */",
+      });
+    }
   }
 
-  if (!/\bwhere\b/i.test(sql) && /\b(select|update|delete)\b/i.test(sql)) {
+  if (!statement.where && (statement.type === "select" || statement.type === "update" || statement.type === "delete")) {
     report.cost += 25;
     report.risks += 1;
     pushBreakdown(report, -25, "Broad scan risk", "No WHERE clause means the database may inspect every row.");
     pushFinding(report, "high", "Missing WHERE filter", "A broad scan can be expensive and risky on large tables.");
   }
 
-  if (/\blower\s*\(|\bupper\s*\(|\bdate\s*\(|\byear\s*\(|\bmonth\s*\(|\bextract\s*\(|\bstrftime\s*\(/i.test(sql)) {
+  if (hasFunctionWrappedPredicate(statement)) {
     report.cost += 18;
     report.risks += 1;
     pushBreakdown(report, -18, "Function predicate", "Function-wrapped columns often block normal index access.");
@@ -318,51 +256,28 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
     );
   }
 
-  const dateExtractionRewrite = {
-    postgres: {
-      test: /\bextract\s*\(\s*year\s+from\s+[a-z_][\w]*\.[a-z_][\w]*\s*\)\s*=\s*\d{4}/i,
-      apply: (text) =>
-        text.replace(
-          /\bextract\s*\(\s*year\s+from\s+([a-z_][\w]*\.[a-z_][\w]*)\s*\)\s*=\s*(\d{4})/gi,
-          (_, column, year) => `${column} >= '${year}-01-01' AND ${column} < '${Number(year) + 1}-01-01'`
-        ),
-    },
-    sqlite: {
-      test: /\bstrftime\s*\(\s*'%Y'\s*,\s*[a-z_][\w]*\.[a-z_][\w]*\s*\)\s*=\s*'?\d{4}'?/i,
-      apply: (text) =>
-        text.replace(
-          /\bstrftime\s*\(\s*'%Y'\s*,\s*([a-z_][\w]*\.[a-z_][\w]*)\s*\)\s*=\s*'?(\d{4})'?/gi,
-          (_, column, year) => `${column} >= '${year}-01-01' AND ${column} < '${Number(year) + 1}-01-01'`
-        ),
-    },
-  }[dialect] || {
-    test: /\byear\s*\(\s*[a-z_][\w]*\.[a-z_][\w]*\s*\)\s*=\s*\d{4}/i,
-    apply: (text) =>
-      text.replace(
-        /\byear\s*\(\s*([a-z_][\w]*\.[a-z_][\w]*)\s*\)\s*=\s*(\d{4})/gi,
-        (_, column, year) => `${column} >= '${year}-01-01' AND ${column} < '${Number(year) + 1}-01-01'`
-      ),
-  };
-
-  if (dateExtractionRewrite.test.test(sql)) {
-    report.optimized = dateExtractionRewrite.apply(report.optimized);
+  const yearEquals = findExtractYearEquals(statement, dialect, trimmedSql);
+  if (yearEquals) {
+    const columnRef = yearEquals.alias ? `${yearEquals.alias}.${yearEquals.column}` : yearEquals.column;
+    const replacement = `${columnRef} >= '${yearEquals.year}-01-01' AND ${columnRef} < '${yearEquals.year + 1}-01-01'`;
+    rewriteEdits.push({ startOffset: yearEquals.loc.start.offset, endOffset: yearEquals.loc.end.offset, replacement });
     pushPlan(report, "good", "Converted date-extraction predicate", "The rewrite uses a date range that can use a normal index.");
   }
 
-  if (/\bnot\s+in\s*\(/i.test(sql)) {
+  if (hasNotIn(statement)) {
     report.cost += 12;
     report.risks += 1;
     pushBreakdown(report, -12, "NOT IN", "NULL handling can make NOT IN both slower and easier to get wrong.");
     pushFinding(report, "medium", "NOT IN can be fragile", "If the subquery returns NULL, NOT IN can behave unexpectedly. Prefer NOT EXISTS when possible.");
   }
 
-  if (/\bor\b/i.test(sql)) {
+  if (hasOr(statement)) {
     report.cost += 8;
     pushBreakdown(report, -8, "OR predicate", "OR branches can make it harder for the planner to use selective indexes.");
     pushFinding(report, "medium", "OR predicate detected", "Several OR branches can reduce index selectivity. Consider UNION ALL when branches target different indexed columns.");
   }
 
-  if (/\blike\s+['"]%/i.test(sql)) {
+  if (likeHasLeadingWildcard(statement)) {
     report.cost += 16;
     report.risks += 1;
     pushBreakdown(report, -16, "Leading wildcard", "A leading wildcard usually prevents b-tree index seeks.");
@@ -380,18 +295,14 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
     );
   }
 
-  if (/\border\s+by\b/i.test(sql) && !/\blimit\b|\bfetch\s+first\b|\btop\s+\d+/i.test(sql)) {
+  if (hasUnboundedOrderBy(statement)) {
     report.cost += 8;
     pushBreakdown(report, -8, "Unbounded sort", "Sorting without pagination can force large memory or disk work.");
     pushFinding(report, "medium", "Unbounded sort", "ORDER BY without a row limit can force large sorts. Add pagination when the caller only needs one page.");
   }
 
-  const hasImplicitCommaJoin = extractFromClause(sql).includes(",");
-  const joinCount = (sql.match(/\bjoin\b/gi) || []).length;
-  const crossJoinCount = (sql.match(/\bcross\s+join\b/gi) || []).length;
-  const joinPredicateCount = (sql.match(/\bon\b/gi) || []).length + (sql.match(/\busing\s*\(/gi) || []).length;
-
-  if (hasImplicitCommaJoin || joinCount - crossJoinCount > joinPredicateCount) {
+  const { hasCommaJoin, hasMissingPredicateJoin } = joinIssues(statement);
+  if (hasCommaJoin || hasMissingPredicateJoin) {
     report.cost += 22;
     report.risks += 1;
     pushBreakdown(report, -22, "Missing join predicate", "Missing join predicates can multiply rows unexpectedly.");
@@ -399,27 +310,31 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
       report,
       "high",
       "Possible Cartesian product",
-      hasImplicitCommaJoin
+      hasCommaJoin
         ? "The FROM clause lists multiple tables separated by commas with no join predicate. Use explicit JOIN ... ON syntax instead."
         : "A JOIN is missing its ON/USING predicate, which can create a Cartesian product."
     );
   }
 
-  const clauses = filterClauses(sql);
+  const columns = collectAllColumnRefs(statement);
+  const filterKeys = collectFilterKeys(statement);
   const indexCandidates = new Map();
   columns.forEach(({ alias, table, column }) => {
+    if (!table) {
+      return;
+    }
     const columnRef = `${table}.${column}`.toLowerCase();
-    if (appearsInFilter(alias, column, clauses) && !existingIndexes.singles.has(columnRef)) {
+    if (appearsInFilter(alias, column, filterKeys) && !existingIndexes.singles.has(columnRef)) {
       indexCandidates.set(columnRef, { table, column });
     }
   });
 
   indexCandidates.forEach(({ table, column }) => {
-    const statement = indexStatement(table, column, dialect);
+    const statementDdl = indexStatement(table, column, dialect);
     report.indexes.push({
       severity: "good",
       title: `${table}.${column}`,
-      body: statement,
+      body: statementDdl,
     });
   });
 
@@ -429,7 +344,7 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
     pushPlan(report, "good", "Added index candidates", "Create indexes after checking cardinality, write volume, and existing compound indexes.");
   }
 
-  const compoundCandidates = compoundIndexCandidates(sql, columns, existingIndexes, dialect);
+  const compoundCandidates = compoundIndexCandidates(statement, columns, filterKeys, existingIndexes, dialect);
   if (compoundCandidates.length) {
     const compoundBonus = Math.min(15, compoundCandidates.length * 5);
     report.cost -= compoundBonus;
@@ -456,6 +371,7 @@ function analyzeSql(rawSql, schema, dialect, explainText) {
   }
 
   report.cost = Math.max(10, Math.min(100, report.cost));
+  report.optimized = rewriteEdits.length ? spliceSql(trimmedSql, rewriteEdits) : trimmedSql;
   report.optimized = formatSql(report.optimized);
   report.diff = buildDiff(report.original, report.optimized);
   report.history = readHistory();
@@ -476,25 +392,23 @@ function indexStatement(table, column, dialect) {
   return `CREATE INDEX ${name} ON ${table} (${column});`;
 }
 
-function compoundIndexCandidates(sql, columns, existingIndexes, dialect) {
+function compoundIndexCandidates(statement, columns, filterKeys, existingIndexes, dialect) {
   const byTable = new Map();
-  const clauses = filterClauses(sql);
   columns.forEach(({ alias, table, column }) => {
+    if (!table) {
+      return;
+    }
     if (!byTable.has(table)) {
       byTable.set(table, new Set());
     }
-    if (appearsInFilter(alias, column, clauses)) {
+    if (appearsInFilter(alias, column, filterKeys)) {
       byTable.get(table).add(column);
     }
   });
 
-  const aliasToTable = tableAliases(sql);
-  const orderMatch = sql.match(/\border\s+by\s+([a-z_][\w]*)\.([a-z_][\w]*)/i);
-  if (orderMatch) {
-    const orderTable = aliasToTable.get(orderMatch[1]) || orderMatch[1];
-    if (byTable.has(orderTable)) {
-      byTable.get(orderTable).add(orderMatch[2]);
-    }
+  const orderCol = orderByColumn(statement);
+  if (orderCol && byTable.has(orderCol.table)) {
+    byTable.get(orderCol.table).add(orderCol.column);
   }
 
   return [...byTable.entries()]
@@ -898,6 +812,21 @@ function scoreFromReport(report) {
 }
 
 function renderReport(report) {
+  if (report.parseFailed) {
+    scoreValue.textContent = "--";
+    scoreRing.style.setProperty("--score", "0%");
+    scoreRing.classList.remove("good", "warn", "bad");
+    scoreRing.classList.add("bad");
+    scoreTitle.textContent = "Couldn't analyze";
+    scoreText.textContent = "This query didn't parse cleanly, so most checks were skipped. See the Findings tab for details.";
+    costMetric.textContent = "--";
+    riskMetric.textContent = report.risks;
+    indexMetric.textContent = report.indexes.length;
+    optimizedOutput.textContent = report.optimized;
+    renderTab();
+    return;
+  }
+
   const score = scoreFromReport(report);
   scoreValue.textContent = score;
   scoreRing.style.setProperty("--score", `${score}%`);
