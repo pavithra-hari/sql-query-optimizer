@@ -1,106 +1,125 @@
 # SQL Query Optimizer
 
-A client-side SQL linter and query lab. Paste a query (and optionally table
-schema notes or an `EXPLAIN` plan), and it flags common performance
-anti-patterns, suggests indexes, and rewrites a couple of safe patterns
-automatically.
+A client-side SQL linter and rewriter. Paste a query (plus optional schema
+notes and an `EXPLAIN` plan) and it scores the query, rewrites the patterns
+it can fix safely, explains every change in plain English, and suggests
+indexes. If you paste the optimized query back in, it reproduces the
+"after" score exactly.
 
-No backend, no build step — open `sql-optimizer.html` in a browser and it
-runs. SQL parsing uses [`node-sql-parser`](https://github.com/taozhi8833998/node-sql-parser),
-loaded from a CDN (see [Dependencies](#dependencies)), so the first load
-needs network access; the browser caches it after that.
+No backend and no build step. It's static files, so it runs from any static
+host (see [Hosting](#hosting)) or straight from disk. SQL parsing uses
+[`node-sql-parser`](https://github.com/taozhi8833998/node-sql-parser),
+loaded from a CDN.
+
+## Try the demo
+
+Click **Sample**. The sample query scores **12**, and the optimizer applies
+five fixes that bring it to **83**: +28 for performance and +43 for
+correctness and style.
+
+1. Comma joins become explicit `INNER JOIN ... ON`.
+2. `EXTRACT(YEAR FROM o.created_at) = 2025` becomes a sargable date range.
+3. `NOT IN (subquery)` becomes the NULL-safe `NOT EXISTS`. This only happens
+   when the schema notes show the outer column can't be NULL (a `PK` or
+   `NOT NULL` column), because otherwise the two forms can return different
+   rows.
+4. `o.status = 'a' OR o.status = 'b'` becomes `o.status IN ('a', 'b')`.
+5. `SELECT *` becomes an explicit column list built from the schema notes.
+
+The remaining 17 points are performance work that only a human can decide:
+an unbounded `ORDER BY` (only the caller knows the right `LIMIT`), and still
+reading every column of `orders` (only you know which columns your code
+uses). Click
+**Use it** to load the optimized query and re-score it.
 
 ## Features
 
-- **Static analysis** — flags `SELECT *`, missing `WHERE` filters, function-wrapped
-  predicates (`LOWER()`, `YEAR()`, ...), fragile `NOT IN`, leading-wildcard
-  `LIKE`, unbounded `ORDER BY`, and missing join predicates (including
-  implicit comma-joins).
-- **Index suggestions** — proposes single-column and compound indexes based on
-  columns used in `WHERE`/`JOIN`/`ORDER BY`, cross-checked against indexes you
-  list in the Schema panel.
-- **EXPLAIN plan analysis** — paste `EXPLAIN`/`EXPLAIN ANALYZE` output to catch
-  sequential scans, disk spills, bad row estimates, and slow plan nodes, with
-  a rendered plan tree.
-- **Natural-language query builder** — describe what you want ("total order
-  value per customer in 2025, top 20") and get a starting query built from
-  your schema notes.
-- **Score, diff, and local history** — a 0–100 score with a cost breakdown,
-  a before/after diff view, and saved runs (via `localStorage`).
+- **Score (0–100).** It starts at 100, and each anti-pattern subtracts
+  points (see the Score tab). The score depends only on the query text, so
+  the same query always gets the same score. Each penalty is tagged
+  **Performance** (the database does less work) or **Correctness & style**
+  (bugs and readability, with the same plan), and the summary reports the
+  gain in each. Some fixes don't make the query faster, such as expanding
+  `SELECT *` or converting comma joins, so they're credited under style,
+  not performance.
+- **Safe automatic rewrites** (the "What changed" tab). Each card shows
+  what changed, why it's faster or safer, a before/after snippet, and any
+  caveat. Every rule leaves the query untouched when it can't be sure the
+  rewrite means the same thing. Examples: a comma-joined table with no join
+  condition, a `NOT IN` whose outer column would become ambiguous inside the
+  subquery, or a mix of commas and JOINs. The rewritten SQL is re-parsed
+  before it's shown, and if it doesn't parse, the original is kept.
+- **"Still worth doing by hand."** Anything the rewrite couldn't fix is
+  listed with advice, such as `LIMIT`, expression indexes for `LOWER(col)`,
+  or full-text search for `LIKE '%x'`.
+- **Static checks:** `SELECT *` (including `o.*` mixed with other columns),
+  missing `WHERE`, Cartesian products (comma-joined tables with no
+  condition, or a `JOIN` without `ON`), implicit comma joins,
+  function-wrapped columns in filters (a function applied only to constants,
+  like `created_at > NOW()`, isn't flagged), `NOT IN (subquery)`, OR chains,
+  leading-wildcard `LIKE`, and unbounded `ORDER BY`.
+- **Index suggestions**, computed on the *optimized* query. A compound index
+  lists equality columns first, then one range or sort column, which is the
+  order a b-tree can use. Join keys get single-column indexes. Columns
+  marked `PK` and existing indexes (matched by leftmost prefix) are skipped.
+- **EXPLAIN plan analysis.** Paste `EXPLAIN`/`EXPLAIN ANALYZE` output to
+  catch sequential scans, disk spills, bad row estimates, and slow nodes,
+  with a rendered plan tree. A plan only describes the query it came from,
+  so once the query changes the plan is marked stale and isn't analyzed.
+- **Natural-language query builder, diff view, and saved runs** (stored in
+  `localStorage`, per browser).
+
+## Rewrite rules by dialect
+
+| Rule | Postgres | MySQL | SQL Server | SQLite |
+|---|---|---|---|---|
+| Year → range | `EXTRACT(YEAR FROM c)` | `YEAR(c)`, `EXTRACT` | `YEAR(c)`, emitting `'YYYYMMDD'` literals | `strftime('%Y', c)` |
+| Day → range | | `DATE(c)` | | `DATE(c)` |
+| Comma joins → JOIN, NOT IN → NOT EXISTS (non-NULL outer column), OR → IN, `SELECT *` expansion | ✓ | ✓ | ✓ | ✓ |
+
+SQL Server gets `'20250101'` rather than `'2025-01-01'` because under some
+language settings it reads the dashed form as year-day-month on a
+`datetime` column.
+
+Suggested `CREATE INDEX` statements use each engine's non-locking syntax
+where it has one: `CONCURRENTLY` on Postgres, `ALGORITHM=INPLACE, LOCK=NONE`
+on MySQL, and `WITH (ONLINE = ON)` on SQL Server.
 
 ## Scope and limitations
 
-This is a heuristic linter. SQL structure — tables, columns, aliases, joins,
-predicates — is parsed into a real AST (`node-sql-parser`) rather than
-guessed from regexes, so it no longer misparses things like a `%`-containing
-string literal or keywords used as function arguments (e.g.
-`EXTRACT(YEAR FROM ...)`). It still won't handle deeply nested subqueries,
-CTEs, or window functions correctly — that's unexplored territory for the
-analysis, not a known-broken one — and if a query doesn't parse at all
-(invalid syntax, an unsupported dialect-specific construct, or just a
-mid-edit paste), the AST-based checks are skipped for that run and a
-"Couldn't fully parse this query" finding explains why, rather than silently
-falling back to a less reliable check.
-
-The Schema/Notes panel, the EXPLAIN panel, and the natural-language query
-builder's intent text are not SQL, so they're still parsed with plain text
-patterns — that's the right tool for free-form notes, not a gap.
-
-Formatting (the multi-line layout in the Query/Optimized panels) and the
-diff view are also still regex-based; that's cosmetic text layout on SQL
-that's already confirmed to parse, so the earlier correctness concerns don't
-apply there.
-
-**The "Optimized Query" panel only auto-rewrites two patterns**:
-`SELECT *` (including qualified wildcards like `o.*`, replaced with a
-placeholder comment) and a dialect-specific year-equality predicate
-(`EXTRACT(YEAR FROM col) = year` on Postgres, `strftime('%Y', col) = 'year'`
-on SQLite, `YEAR(col) = year` on MySQL/SQL Server — rewritten to a sargable
-date range). Both rewrites are located via the AST and spliced into the
-original text by character offset, not by regex substitution. Every other
-finding — missing join predicates, `NOT IN`, leading-wildcard `LIKE`,
-unbounded sorts, etc. — is flagged with an explanation but left for you to
-fix manually, since rewriting those safely requires understanding intent the
-tool doesn't have.
-
-A multi-statement paste (`SELECT 1; SELECT 2;`) is flagged and only the
-first statement is analyzed, rather than treating the whole blob as one
-query.
-
-The dialect selector (Postgres/MySQL/SQL Server/SQLite) adjusts some analysis
-and generated SQL: date-extraction rewrites recognize each dialect's idiom
-(`EXTRACT(YEAR FROM ...)` for Postgres, `strftime('%Y', ...)` for SQLite,
-`YEAR(...)` for MySQL/SQL Server), suggested `CREATE INDEX` statements use
-each engine's non-locking syntax where available (`CONCURRENTLY` on
-Postgres, `ALGORITHM=INPLACE, LOCK=NONE` on MySQL, `WITH (ONLINE = ON)` on
-SQL Server), and the leading-wildcard `LIKE` finding recommends the
-matching full-text option (pg_trgm, FULLTEXT, Full-Text Search, FTS5). Other
-checks (missing WHERE, NOT IN, unbounded sorts, join predicates) remain
-dialect-agnostic since the underlying risk is the same across engines.
+This is a heuristic tool, not a planner. SQL is parsed into a real AST, but
+the analysis only covers the top-level statement. CTEs, `UNION` branches,
+and derived tables aren't analyzed, and window functions are untested.
+Expanding `SELECT *` keeps every column, so the results stay identical. The
+real I/O savings come from deleting the columns you don't read. Rewritten
+SQL is regenerated from the AST, which means comments in a rewritten query
+are dropped.
 
 ## Files
 
-- `sql-optimizer.html` — layout
-- `sql-optimizer.css` — styling, with light/dark theme support via
-  `prefers-color-scheme`
-- `sql-parser.js` — SQL → AST parsing wrapper around `node-sql-parser`
-  (dialect mapping, column/alias/join extraction, the two auto-rewrites);
-  pure logic, no DOM access
-- `sql-optimizer.js` — analysis logic, UI rendering, and state
+- `index.html`: layout
+- `sql-optimizer.css`: styling, with light/dark themes via `prefers-color-scheme`
+- `sql-parser.js`: AST helpers around `node-sql-parser` (detection,
+  predicate classification, SQL regeneration). Pure logic, no DOM access.
+- `sql-rewriter.js`: the rewrite rules. Pure logic, no DOM access.
+- `sql-optimizer.js`: scoring, index suggestions, EXPLAIN analysis, and the UI
 
-## Dependencies
-
-- [`node-sql-parser`](https://github.com/taozhi8833998/node-sql-parser)
-  `5.4.0`, loaded via a pinned, integrity-checked `<script>` tag from unpkg
-  in `sql-optimizer.html`. No npm install, no build step — it's a plain
-  global (`Parser`) like every other script here.
-
-## Running
+## Running locally
 
 ```
-open sql-optimizer.html
+open index.html
 ```
 
-or serve the directory with any static file server. The first load needs
-network access to fetch the CDN script above; the browser caches it after
-that.
+The first load needs network access to fetch the pinned, integrity-checked
+`node-sql-parser@5.4.0` script from unpkg. The browser caches it after that.
+
+## Hosting
+
+It's static files, so any static host works:
+
+- **GitHub Pages** (public repo): go to Settings → Pages, set Source to
+  "Deploy from a branch", and choose `main` / `(root)`. The site is served at
+  `https://<user>.github.io/<repo>/` and redeploys on every push to `main`.
+- **Netlify / Cloudflare Pages** (these also work with private repos):
+  connect the repo, leave the build command empty, and set the publish
+  directory to the repo root.

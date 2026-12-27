@@ -19,10 +19,13 @@ function getParser() {
   return parserInstance;
 }
 
+function databaseFor(dialect) {
+  return DIALECT_MAP[dialect] || "postgresql";
+}
+
 function parseSql(sql, dialect) {
-  const database = DIALECT_MAP[dialect] || "postgresql";
   try {
-    const ast = getParser().astify(sql, { database, parseOptions: { includeLocations: true } });
+    const ast = getParser().astify(sql, { database: databaseFor(dialect), parseOptions: { includeLocations: true } });
     const statements = Array.isArray(ast) ? ast : [ast];
     return { ok: true, statement: statements[0], multipleStatements: statements.length > 1 };
   } catch (e) {
@@ -53,17 +56,6 @@ function refName(x) {
   return null;
 }
 
-function collectTableAliases(statement) {
-  const aliases = new Map();
-  (statement.from || []).forEach((entry) => {
-    if (entry && typeof entry.table === "string") {
-      const alias = entry.as || entry.table;
-      aliases.set(alias, entry.table);
-    }
-  });
-  return aliases;
-}
-
 function walkNodes(node, visit) {
   if (node == null || typeof node !== "object") {
     return;
@@ -80,89 +72,92 @@ function walkNodes(node, visit) {
   });
 }
 
-// Replaces detectColumns: every alias.column reference anywhere in the
-// statement (SELECT list, WHERE, JOIN conditions, GROUP BY, ORDER BY, ...).
-function collectAllColumnRefs(statement) {
-  const aliasMap = collectTableAliases(statement);
-  const refs = [];
-  walkNodes(statement, (node) => {
-    if (node.type !== "column_ref") {
-      return;
-    }
-    const alias = refName(node.table);
-    const column = refName(node.column);
-    if (!column || column === "*") {
-      return;
-    }
-    const table = (alias && aliasMap.get(alias)) || alias;
-    refs.push({ alias, table, column });
-  });
-  return refs;
+function fromAlias(entry) {
+  return entry.as || entry.table;
 }
 
-// Replaces filterClauses + appearsInFilter: which alias.column / bare-column
-// references appear in a genuine filter position (WHERE, JOIN ON, HAVING,
-// JOIN USING), as opposed to merely appearing in the SELECT list or ORDER BY.
-function collectFilterKeys(statement) {
-  const qualified = new Set();
-  const bare = new Set();
-
-  function collectQualified(node) {
-    walkNodes(node, (n) => {
-      if (n.type !== "column_ref") {
-        return;
-      }
-      const alias = refName(n.table);
-      const column = refName(n.column);
-      if (alias && column) {
-        qualified.add(`${alias}.${column}`.toLowerCase());
+// Aliases from the top-level FROM and from every nested subquery, so a
+// column like r.customer_id inside a NOT EXISTS (...) still resolves to its
+// real table for index suggestions.
+function collectTableAliases(statement) {
+  const aliases = new Map();
+  walkNodes(statement, (node) => {
+    if (!Array.isArray(node.from)) {
+      return;
+    }
+    node.from.forEach((entry) => {
+      if (entry && typeof entry.table === "string" && !aliases.has(fromAlias(entry))) {
+        aliases.set(fromAlias(entry), entry.table);
       }
     });
-  }
+  });
+  return aliases;
+}
 
-  collectQualified(statement.where);
-  collectQualified(statement.having);
-  (statement.from || []).forEach((entry) => {
-    if (entry.on) {
-      collectQualified(entry.on);
-    }
-    if (entry.using) {
-      entry.using.forEach((u) => {
-        const column = refName(u);
-        if (column) {
-          bare.add(column.toLowerCase());
-        }
-      });
+function columnInfo(node) {
+  if (!node || node.type !== "column_ref") {
+    return null;
+  }
+  const column = refName(node.column);
+  if (!column || column === "*") {
+    return null;
+  }
+  return { alias: refName(node.table), column };
+}
+
+function containsColumnRef(node) {
+  let found = false;
+  walkNodes(node, (n) => {
+    if (columnInfo(n)) {
+      found = true;
     }
   });
-
-  return { qualified, bare };
+  return found;
 }
 
-function appearsInFilter(alias, column, filterKeys) {
-  if (!column) {
+function isLiteral(node) {
+  return !!node && ["number", "single_quote_string", "string", "bool", "null", "date", "datetime", "timestamp"].includes(node.type);
+}
+
+// Splits a top-level AND chain into its conjuncts. A parenthesized AND is
+// kept whole: the parentheses were the user's grouping, not ours to undo.
+function splitAnd(node) {
+  if (!node) {
+    return [];
+  }
+  if (node.type === "binary_expr" && node.operator === "AND" && !node.parentheses) {
+    return [...splitAnd(node.left), ...splitAnd(node.right)];
+  }
+  return [node];
+}
+
+function joinAnd(conjuncts) {
+  if (!conjuncts.length) {
+    return null;
+  }
+  return conjuncts.reduce((left, right) => ({ type: "binary_expr", operator: "AND", left, right }));
+}
+
+// alias.col = alias2.col equality linking `alias` to one of `others`.
+function linksAlias(conjunct, alias, others) {
+  if (!conjunct || conjunct.type !== "binary_expr" || conjunct.operator !== "=") {
     return false;
   }
-  if (alias && filterKeys.qualified.has(`${alias}.${column}`.toLowerCase())) {
-    return true;
+  const left = columnInfo(conjunct.left);
+  const right = columnInfo(conjunct.right);
+  if (!left || !right || !left.alias || !right.alias) {
+    return false;
   }
-  return filterKeys.bare.has(column.toLowerCase());
+  return (left.alias === alias && others.has(right.alias)) || (right.alias === alias && others.has(left.alias));
 }
 
-// Replaces the /select\s+\*/i regex. Also catches qualified wildcards (o.*),
-// which that regex missed - same anti-pattern, no extra cost to detect.
-function findSelectStar(statement) {
-  if (!statement.columns || statement.columns.length !== 1) {
-    return null;
-  }
-  const col = statement.columns[0];
-  if (!col.expr || col.expr.type !== "column_ref") {
-    return null;
-  }
-  if (refName(col.expr.column) !== "*") {
-    return null;
-  }
-  return { alias: refName(col.expr.table) };
+// Every star in the SELECT list, bare (*) or qualified (o.*), in any
+// position - not just a lone `SELECT *`.
+function findSelectStars(statement) {
+  return (statement.columns || [])
+    .map((col, index) => ({ col, index }))
+    .filter(({ col }) => col && col.expr && col.expr.type === "column_ref" && refName(col.expr.column) === "*")
+    .map(({ col, index }) => ({ index, alias: refName(col.expr.table) }));
 }
 
 function extractYearLiteral(node) {
@@ -172,163 +167,131 @@ function extractYearLiteral(node) {
   if (node.type === "number") {
     return node.value;
   }
-  if (node.type === "single_quote_string") {
+  if (node.type === "single_quote_string" && /^\d{4}$/.test(node.value)) {
     return parseInt(node.value, 10);
   }
   return null;
 }
 
-// Dialect-exclusive dispatch, matching the old regex table's behavior
-// exactly: postgres only recognizes EXTRACT(YEAR FROM ...), sqlite only
-// recognizes strftime('%Y', ...), and everything else (mysql, sqlserver, any
-// unrecognized dialect string - mirroring mysql's original intentional
-// fallthrough) only recognizes the generic YEAR(...) function form. Each
-// dialect's grammar still happens to parse the *other* forms as a generic
-// function-call node, so without this gating e.g. a postgres-dialect query
-// using YEAR(...) would also match, which the original implementation never did.
-function yearFunctionColumn(fnNode, dialect) {
-  if (dialect === "postgres") {
-    if (fnNode.type !== "extract") {
-      return null;
-    }
-    if (!fnNode.args || !fnNode.args.field || fnNode.args.field.toUpperCase() !== "YEAR") {
-      return null;
-    }
-    const src = fnNode.args.source;
-    if (!src || src.type !== "column_ref") {
-      return null;
-    }
-    return { alias: refName(src.table), column: refName(src.column) };
-  }
+function functionName(fnNode) {
+  const nameNode = fnNode.name && fnNode.name.name && fnNode.name.name[0];
+  return (nameNode && refName(nameNode)) || "";
+}
 
+// Recognizes the year-extraction idiom each dialect actually supports:
+// EXTRACT(YEAR FROM col) on Postgres and MySQL, YEAR(col) on MySQL and SQL
+// Server, strftime('%Y', col) on SQLite.
+function yearFunctionColumn(fnNode, dialect) {
+  if (!fnNode) {
+    return null;
+  }
+  if (fnNode.type === "extract") {
+    if (dialect !== "postgres" && dialect !== "mysql") {
+      return null;
+    }
+    const field = fnNode.args && fnNode.args.field;
+    return field && field.toUpperCase() === "YEAR" ? columnInfo(fnNode.args.source) : null;
+  }
   if (fnNode.type !== "function") {
     return null;
   }
-  const nameNode = fnNode.name && fnNode.name.name && fnNode.name.name[0];
-  const name = nameNode && refName(nameNode);
-  if (!name) {
-    return null;
-  }
-  const args = fnNode.args && fnNode.args.value;
-  if (!args || !args.length) {
-    return null;
-  }
-
+  const name = functionName(fnNode).toLowerCase();
+  const args = (fnNode.args && fnNode.args.value) || [];
   if (dialect === "sqlite") {
-    if (name.toLowerCase() !== "strftime") {
+    return name === "strftime" && args[0] && args[0].value === "%Y" ? columnInfo(args[1]) : null;
+  }
+  if (dialect === "mysql" || dialect === "sqlserver") {
+    return name === "year" && args.length === 1 ? columnInfo(args[0]) : null;
+  }
+  return null;
+}
+
+// DATE(col) = 'YYYY-MM-DD' on MySQL and SQLite.
+function dateFunctionColumn(fnNode, dialect) {
+  if (!fnNode || fnNode.type !== "function" || (dialect !== "mysql" && dialect !== "sqlite")) {
+    return null;
+  }
+  const args = (fnNode.args && fnNode.args.value) || [];
+  return functionName(fnNode).toLowerCase() === "date" && args.length === 1 ? columnInfo(args[0]) : null;
+}
+
+function hasNotInSubquery(statement) {
+  let found = false;
+  walkNodes(statement.where, (node) => {
+    if (node.type === "binary_expr" && node.operator === "NOT IN" && subqueryOf(node.right)) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+function subqueryOf(node) {
+  const value = node && node.type === "expr_list" && node.value;
+  return value && value.length === 1 && value[0] && value[0].ast ? value[0].ast : null;
+}
+
+// Leaves of an OR chain, flattened across parentheses (OR is associative).
+function orLeaves(node) {
+  if (node && node.type === "binary_expr" && node.operator === "OR") {
+    return [...orLeaves(node.left), ...orLeaves(node.right)];
+  }
+  return [node];
+}
+
+// col = 'a' OR col = 'b' OR ... on one column: equivalent to col IN (...).
+function sameColumnEqualityChain(node) {
+  const leaves = orLeaves(node);
+  if (leaves.length < 2) {
+    return null;
+  }
+  let key = null;
+  let column = null;
+  const values = [];
+  for (const leaf of leaves) {
+    if (!leaf || leaf.type !== "binary_expr" || leaf.operator !== "=") {
       return null;
     }
-    const formatArg = args[0];
-    const colNode = args[1];
-    if (!formatArg || formatArg.value !== "%Y" || !colNode || colNode.type !== "column_ref") {
+    const [colSide, valueSide] = columnInfo(leaf.left) ? [leaf.left, leaf.right] : [leaf.right, leaf.left];
+    const col = columnInfo(colSide);
+    if (!col || !isLiteral(valueSide)) {
       return null;
     }
-    return { alias: refName(colNode.table), column: refName(colNode.column) };
+    const thisKey = `${col.alias || ""}.${col.column}`.toLowerCase();
+    if (key && key !== thisKey) {
+      return null;
+    }
+    key = thisKey;
+    column = column || colSide;
+    values.push(valueSide);
   }
-
-  if (name.toUpperCase() !== "YEAR") {
-    return null;
-  }
-  const colNode = args[0];
-  if (!colNode || colNode.type !== "column_ref") {
-    return null;
-  }
-  return { alias: refName(colNode.table), column: refName(colNode.column) };
+  return { column, values };
 }
 
-// Some dialects attach trailing whitespace to a node's own .loc span
-// (confirmed empirically: mysql's YEAR() binary_expr includes the space
-// before the next AND), which would otherwise swallow the separator needed
-// before whatever follows when the span is spliced out.
-function trimTrailingWhitespace(text, startOffset, endOffset) {
-  let end = endOffset;
-  while (end > startOffset && /\s/.test(text[end - 1])) {
-    end -= 1;
-  }
-  return end;
-}
-
-// Some dialects (confirmed empirically: sqlite) don't attach .loc to a
-// top-level binary_expr even with includeLocations:true, though its operand
-// (the function-call node) does carry one. Fall back to anchoring on the
-// left operand's span and scanning forward for the trailing "= <literal>".
-function resolveBinaryExprLoc(node, originalSql) {
-  if (node.loc) {
-    return node.loc;
-  }
-  if (!node.left || !node.left.loc || !originalSql) {
-    return null;
-  }
-  const tail = originalSql.slice(node.left.loc.end.offset);
-  const match = tail.match(/^\s*=\s*('?\d{4}'?)/);
-  if (!match) {
-    return null;
-  }
-  return {
-    start: node.left.loc.start,
-    end: { offset: node.left.loc.end.offset + match[0].length },
-  };
-}
-
-// Replaces the dateExtractionRewrite regex table. Dialect dispatch mirrors
-// today's behavior: postgres uses EXTRACT(YEAR FROM ...), sqlite uses
-// strftime('%Y', ...), everything else (including mysql's intentional
-// fallthrough) uses the generic YEAR(...) function form.
-function findExtractYearEquals(statement, dialect, originalSql) {
-  let found = null;
-
-  function visit(node) {
-    if (!node || typeof node !== "object" || found) {
+// Counts maximal OR chains in WHERE, split into same-column equality chains
+// (harmless, just verbose) and OR across different columns (selectivity risk).
+function orIssues(statement) {
+  const result = { sameColumn: 0, mixed: 0 };
+  function scan(node) {
+    if (!node || typeof node !== "object") {
       return;
     }
-    if (node.type === "binary_expr" && node.operator === "=") {
-      const colInfo = yearFunctionColumn(node.left, dialect);
-      const year = extractYearLiteral(node.right);
-      if (colInfo && colInfo.column && year) {
-        const loc = resolveBinaryExprLoc(node, originalSql);
-        if (loc && originalSql) {
-          const trimmedEnd = trimTrailingWhitespace(originalSql, loc.start.offset, loc.end.offset);
-          found = {
-            loc: { start: loc.start, end: { offset: trimmedEnd } },
-            alias: colInfo.alias,
-            column: colInfo.column,
-            year,
-          };
-        } else if (loc) {
-          found = { loc, alias: colInfo.alias, column: colInfo.column, year };
-        }
-        return;
+    if (node.type === "binary_expr" && node.operator === "OR") {
+      if (sameColumnEqualityChain(node)) {
+        result.sameColumn += 1;
+      } else {
+        result.mixed += 1;
       }
+      orLeaves(node).forEach((leaf) => scan(leaf));
+      return;
     }
     Object.keys(node).forEach((key) => {
       if (key !== "loc") {
-        visit(node[key]);
+        scan(node[key]);
       }
     });
   }
-
-  visit(statement.where);
-  return found;
-}
-
-function hasNotIn(statement) {
-  let found = false;
-  walkNodes(statement.where, (node) => {
-    if (node.type === "binary_expr" && node.operator === "NOT IN") {
-      found = true;
-    }
-  });
-  return found;
-}
-
-function hasOr(statement) {
-  let found = false;
-  walkNodes(statement.where, (node) => {
-    if (node.type === "binary_expr" && node.operator === "OR") {
-      found = true;
-    }
-  });
-  return found;
+  scan(statement.where);
+  return result;
 }
 
 function likeHasLeadingWildcard(statement) {
@@ -336,9 +299,8 @@ function likeHasLeadingWildcard(statement) {
   walkNodes(statement.where, (node) => {
     if (
       node.type === "binary_expr" &&
-      node.operator === "LIKE" &&
+      /LIKE$/i.test(node.operator || "") &&
       node.right &&
-      node.right.type === "single_quote_string" &&
       typeof node.right.value === "string" &&
       node.right.value.startsWith("%")
     ) {
@@ -348,34 +310,33 @@ function likeHasLeadingWildcard(statement) {
   return found;
 }
 
-const COMPARISON_OPERATORS = new Set(["=", "!=", "<>", "<", ">", "<=", ">="]);
+const COMPARISON_OPERATORS = new Set(["=", "!=", "<>", "<", ">", "<=", ">=", "IN", "NOT IN", "LIKE", "NOT LIKE", "ILIKE", "BETWEEN"]);
 
-// Deliberately broader than the old regex (which matched LOWER/UPPER/DATE/
-// YEAR/MONTH/EXTRACT/STRFTIME anywhere in the whole query, including the
-// SELECT list): this checks any function/extract operand of a comparison
-// inside WHERE/HAVING/ON specifically, which is both more correct (it's a
-// predicate check, not a "function appears somewhere" check) and more
-// general (covers any function name, not a hardcoded list).
-function hasFunctionWrappedPredicate(statement) {
-  let found = false;
+// A comparison where a column is wrapped in a function (LOWER(email) = ...).
+// A function applied only to constants (created_at > NOW()) is fine and is
+// not counted: the column side is still bare, so an index can be used.
+function functionWrappedPredicates(statement, dialect) {
+  const found = [];
+  const isWrappedColumn = (side) =>
+    side && (side.type === "function" || side.type === "extract") && containsColumnRef(side);
   function scan(node) {
     walkNodes(node, (n) => {
       if (n.type !== "binary_expr" || !COMPARISON_OPERATORS.has(n.operator)) {
         return;
       }
-      const sideIsFunction = (side) => side && (side.type === "function" || side.type === "extract");
-      if (sideIsFunction(n.left) || sideIsFunction(n.right)) {
-        found = true;
-      }
+      [n.left, n.right].forEach((side) => {
+        if (isWrappedColumn(side)) {
+          found.push({
+            node: n,
+            rewritable: !!(yearFunctionColumn(side, dialect) || dateFunctionColumn(side, dialect)),
+          });
+        }
+      });
     });
   }
   scan(statement.where);
   scan(statement.having);
-  (statement.from || []).forEach((entry) => {
-    if (entry.on) {
-      scan(entry.on);
-    }
-  });
+  (statement.from || []).forEach((entry) => scan(entry.on));
   return found;
 }
 
@@ -384,54 +345,210 @@ function hasUnboundedOrderBy(statement) {
     return false;
   }
   const hasLimit = !!(statement.limit && statement.limit.value && statement.limit.value.length);
-  const hasTop = !!statement.top;
-  return !hasLimit && !hasTop;
+  return !hasLimit && !statement.top;
 }
 
-// Replaces extractFromClause + the hasImplicitCommaJoin/joinCount/
-// crossJoinCount/joinPredicateCount arithmetic.
+// Classifies the FROM clause:
+//  - implicitJoins: comma-separated tables (FROM a, b) whose join conditions
+//    live in WHERE - works, but easy to break.
+//  - disconnected: comma-joined tables with no join condition anywhere,
+//    i.e. a real Cartesian product.
+//  - missingOn: explicit JOINs with no ON/USING.
 function joinIssues(statement) {
   const from = statement.from || [];
-  let hasCommaJoin = false;
-  let hasMissingPredicateJoin = false;
+  const conjuncts = splitAnd(statement.where);
+  const commaAliases = [];
+  const missingOn = [];
 
   for (let i = 1; i < from.length; i += 1) {
     const entry = from[i];
     if (!entry.join) {
-      hasCommaJoin = true;
+      commaAliases.push(fromAlias(entry));
     } else if (!/cross/i.test(entry.join) && !entry.on && !(entry.using && entry.using.length)) {
-      hasMissingPredicateJoin = true;
+      missingOn.push(fromAlias(entry));
     }
   }
 
-  return { hasCommaJoin, hasMissingPredicateJoin };
-}
-
-// Replaces the dedicated ORDER BY alias.column regex inside
-// compoundIndexCandidates.
-function orderByColumn(statement) {
-  const aliasMap = collectTableAliases(statement);
-  const first = statement.orderby && statement.orderby[0];
-  if (!first || !first.expr || first.expr.type !== "column_ref") {
-    return null;
-  }
-  const alias = refName(first.expr.table);
-  const column = refName(first.expr.column);
-  if (!alias || !column) {
-    return null;
-  }
-  const table = aliasMap.get(alias) || alias;
-  return { alias, table, column };
-}
-
-// Generic offset-based text splicer: applies {startOffset, endOffset,
-// replacement} edits right-to-left so earlier offsets stay valid as later
-// ones are replaced.
-function spliceSql(original, edits) {
-  const sorted = [...edits].sort((a, b) => b.startOffset - a.startOffset);
-  let result = original;
-  sorted.forEach(({ startOffset, endOffset, replacement }) => {
-    result = result.slice(0, startOffset) + replacement + result.slice(endOffset);
+  // A comma-joined table is "connected" if WHERE links it, directly or
+  // through other tables, to the rest of the query.
+  const connected = new Set(from.length ? [fromAlias(from[0])] : []);
+  from.slice(1).forEach((entry) => {
+    if (entry.join) {
+      connected.add(fromAlias(entry));
+    }
   });
-  return result;
+  let grew = true;
+  while (grew) {
+    grew = false;
+    commaAliases.forEach((alias) => {
+      if (!connected.has(alias) && conjuncts.some((c) => linksAlias(c, alias, connected))) {
+        connected.add(alias);
+        grew = true;
+      }
+    });
+  }
+
+  return {
+    implicitJoins: commaAliases.length > 0,
+    disconnected: commaAliases.filter((alias) => !connected.has(alias)),
+    missingOn,
+  };
+}
+
+function resolveTable(alias, aliasMap, statement) {
+  if (alias) {
+    return aliasMap.get(alias) || alias;
+  }
+  // An unqualified column is unambiguous when the query reads one table.
+  const from = statement.from || [];
+  return from.length === 1 && typeof from[0].table === "string" ? from[0].table : null;
+}
+
+// How each column is used in a filter position (WHERE / JOIN ON / HAVING,
+// including subqueries): compared to a constant with = or IN ("eq"), with a
+// range operator ("range"), or to another column ("join").
+function classifyPredicates(statement) {
+  const aliasMap = collectTableAliases(statement);
+  const usage = new Map();
+
+  function mark(colNode, kind) {
+    const col = columnInfo(colNode);
+    if (!col) {
+      return;
+    }
+    const table = resolveTable(col.alias, aliasMap, statement);
+    if (!table) {
+      return;
+    }
+    const key = `${table}.${col.column}`.toLowerCase();
+    if (!usage.has(key)) {
+      usage.set(key, { table, column: col.column, eq: false, range: false, join: false });
+    }
+    usage.get(key)[kind] = true;
+  }
+
+  function scan(node) {
+    walkNodes(node, (n) => {
+      if (n.type !== "binary_expr") {
+        return;
+      }
+      const leftCol = columnInfo(n.left);
+      const rightCol = columnInfo(n.right);
+      if (leftCol && rightCol) {
+        if (n.operator === "=") {
+          mark(n.left, "join");
+          mark(n.right, "join");
+        }
+        return;
+      }
+      const colNode = leftCol ? n.left : rightCol ? n.right : null;
+      if (!colNode) {
+        return;
+      }
+      if (n.operator === "=" || n.operator === "IN") {
+        mark(colNode, "eq");
+      } else if (["<", ">", "<=", ">=", "BETWEEN"].includes(n.operator)) {
+        mark(colNode, "range");
+      }
+    });
+  }
+
+  walkNodes(statement, (node) => {
+    if (node.where) {
+      scan(node.where);
+    }
+    if (node.having) {
+      scan(node.having);
+    }
+    if (Array.isArray(node.from)) {
+      node.from.forEach((entry) => entry && scan(entry.on));
+    }
+  });
+
+  return usage;
+}
+
+function orderByColumn(statement) {
+  const first = statement.orderby && statement.orderby[0];
+  const col = first && columnInfo(first.expr);
+  if (!col) {
+    return null;
+  }
+  const table = resolveTable(col.alias, collectTableAliases(statement), statement);
+  return table ? { table, column: col.column } : null;
+}
+
+const RESERVED_WORDS = new Set(
+  (
+    "all alter analyze and any as asc between by case cast check collate column constraint create cross current_date " +
+    "current_time current_timestamp current_user database date day default delete desc distinct drop else end except " +
+    "exists explain false fetch first for foreign from full grant group having in index inner insert intersect interval " +
+    "into is join key last lateral left level like limit minus month natural next not null of offset on only or order " +
+    "outer over partition percent primary range rank recursive references right row rows schema select session set " +
+    "size table then time timestamp to top trigger true union unique update user using value values view when where " +
+    "window with year"
+  ).split(" ")
+);
+
+// sqlify quotes every identifier ("o".customer_id, `orders`, [o]). Strip
+// quotes from plain identifiers so the output reads like hand-written SQL,
+// leaving string literals and identifiers that genuinely need quoting alone.
+// Postgres folds unquoted names to lowercase, so only lowercase names are
+// unquoted there.
+function unquoteIdentifiers(sql, dialect) {
+  const plain = dialect === "postgres" ? /^[a-z_][a-z0-9_]*$/ : /^[a-z_][a-z0-9_]*$/i;
+  const closers = { '"': '"', "`": "`", "[": "]" };
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < sql.length) {
+        if (sql[j] === "'" && sql[j + 1] === "'") {
+          j += 2;
+        } else if (sql[j] === "'") {
+          break;
+        } else {
+          j += 1;
+        }
+      }
+      out += sql.slice(i, j + 1);
+      i = j + 1;
+      continue;
+    }
+    if (closers[ch]) {
+      const end = sql.indexOf(closers[ch], i + 1);
+      if (end > i) {
+        const name = sql.slice(i + 1, end);
+        out += plain.test(name) && !RESERVED_WORDS.has(name.toLowerCase()) ? name : sql.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function astToSql(ast, dialect) {
+  return unquoteIdentifiers(getParser().sqlify(ast, { database: databaseFor(dialect) }), dialect);
+}
+
+function exprToSql(node, dialect) {
+  return unquoteIdentifiers(getParser().exprToSQL(node, { database: databaseFor(dialect) }), dialect);
+}
+
+// Builds an expression AST in the right dialect's shape by parsing a small
+// snippet, rather than hand-assembling nodes the library might render
+// differently per dialect.
+function parseExpr(text, dialect) {
+  const ast = getParser().astify(`SELECT 1 FROM t__ WHERE ${text}`, { database: databaseFor(dialect) });
+  return (Array.isArray(ast) ? ast[0] : ast).where;
+}
+
+function parseColumns(columnList, dialect) {
+  const ast = getParser().astify(`SELECT ${columnList.join(", ")} FROM t__`, { database: databaseFor(dialect) });
+  return (Array.isArray(ast) ? ast[0] : ast).columns;
 }
