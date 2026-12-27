@@ -1,5 +1,7 @@
 # SQL Query Optimizer
 
+**[Live demo →](https://pavithra-hari.github.io/sql-query-optimizer/)**
+
 A client-side SQL linter and rewriter. Paste a query (plus optional schema
 notes and an `EXPLAIN` plan) and it scores the query, rewrites the patterns
 it can fix safely, explains every change in plain English, and suggests
